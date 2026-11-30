@@ -33,15 +33,17 @@ function buildJarvisSessionId() {
   return 'Jarvis;' + Buffer.from(rawCreds).toString('base64');
 }
 
-async function createSocket(phoneNumber = '') {
+async function createSocket(phoneNumber = '', retries = 1, keepAuth = false) {
   if (sock) {
     try { sock.ev.removeAllListeners(); sock.end(undefined); } catch {}
     sock = null;
   }
-  resetAuthFolder();
+  if (!keepAuth) {
+    resetAuthFolder();
+  }
   latestQr = null;
   latestSessionId = null;
-  latestPairingCode = '';
+  if (!keepAuth) latestPairingCode = '';
   latestStatus = 'Connecting to WhatsApp...';
 
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
@@ -55,7 +57,7 @@ async function createSocket(phoneNumber = '') {
       version,
       logger: pino({ level: 'silent' }),
       auth: state,
-      browser: Browsers.macOS('Desktop'),
+      browser: Browsers.ubuntu('Chrome'),
       markOnlineOnConnect: false,
       connectTimeoutMs: 60000,
       defaultQueryTimeoutMs: 60000
@@ -65,7 +67,7 @@ async function createSocket(phoneNumber = '') {
 
     sock.ev.on('connection.update', async (update) => {
       const { qr, connection, lastDisconnect } = update;
-      const statusCode = lastDisconnect?.error?.output?.statusCode || '';
+      const statusCode = Number(lastDisconnect?.error?.output?.statusCode || 0);
       const errMsg = lastDisconnect?.error?.message || '';
       console.log('CONN UPDATE:', JSON.stringify({ connection, hasQr: Boolean(qr), statusCode, errMsg }));
 
@@ -75,17 +77,16 @@ async function createSocket(phoneNumber = '') {
         if (!settled) { settled = true; resolve({ ok: true }); }
       }
 
-      if (phoneNumber && !pairRequested && connection === 'connecting') {
+      if (phoneNumber && !pairRequested && (connection === 'connecting' || qr)) {
         pairRequested = true;
         try {
           let cleanNum = phoneNumber.replace(/[^0-9]/g, '');
           if (cleanNum.length === 10) cleanNum = '91' + cleanNum;
-          await delay(3500);
+          await delay(2500);
           const rawCode = await sock.requestPairingCode(cleanNum);
-          const formattedCode = rawCode ? rawCode.match(/.{1,4}/g)?.join('-') || rawCode : '';
+          const formattedCode = rawCode ? rawCode.match(/.{1,4}/g).join('-') : '';
           latestPairingCode = formattedCode;
-          latestStatus = 'Pairing Code Ready — Enter within 30s';
-          console.log('PAIR CODE GENERATED:', formattedCode);
+          latestStatus = 'Pairing Code Ready';
           if (!settled) { settled = true; resolve({ code: formattedCode }); }
         } catch (err) {
           console.error('PAIR ERROR:', err);
@@ -99,10 +100,16 @@ async function createSocket(phoneNumber = '') {
         latestSessionId = buildJarvisSessionId();
         latestQr = null;
         latestStatus = latestSessionId ? 'Connected! Session ID ready' : 'Connected, building Session ID...';
-        console.log('SESSION BUILT:', Boolean(latestSessionId));
       } else if (connection === 'close') {
-        if (Number(statusCode) === 401) {
+        if (statusCode === 401) {
           resetAuthFolder();
+        }
+        if (statusCode === 428 && retries > 0 && !latestSessionId) {
+          if (!settled) { settled = true; }
+          latestStatus = 'Connection Terminated (428) — Retrying...';
+          await delay(2000);
+          createSocket(phoneNumber, retries - 1, true).then(resolve).catch(reject);
+          return;
         }
         if (!latestSessionId) {
           latestStatus = `Error: ${errMsg || 'Connection Closed'} (${statusCode})`;
@@ -171,7 +178,7 @@ function renderPage(req, res) {
           if (copied) {
             document.getElementById('status').innerText = 'Copied to clipboard!';
           } else {
-            document.getElementById('status').innerText = 'Text selected — tap Copy from menu';
+            document.getElementById('status').innerText = 'Text selected - tap Copy from menu';
           }
         }
         async function startQr() {
