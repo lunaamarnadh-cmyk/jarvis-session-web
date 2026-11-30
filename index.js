@@ -55,14 +55,19 @@ async function createSocket(phoneNumber = '') {
       version,
       logger: pino({ level: 'silent' }),
       auth: state,
-      browser: Browsers.ubuntu('Chrome'),
-      markOnlineOnConnect: false
+      browser: Browsers.macOS('Desktop'),
+      markOnlineOnConnect: false,
+      connectTimeoutMs: 60000,
+      defaultQueryTimeoutMs: 60000
     });
 
     sock.ev.on('creds.update', saveCreds);
 
     sock.ev.on('connection.update', async (update) => {
       const { qr, connection, lastDisconnect } = update;
+      const statusCode = lastDisconnect?.error?.output?.statusCode || '';
+      const errMsg = lastDisconnect?.error?.message || '';
+      console.log('CONN UPDATE:', JSON.stringify({ connection, hasQr: Boolean(qr), statusCode, errMsg }));
 
       if (qr && !phoneNumber) {
         latestQr = await QRCode.toDataURL(qr);
@@ -70,39 +75,41 @@ async function createSocket(phoneNumber = '') {
         if (!settled) { settled = true; resolve({ ok: true }); }
       }
 
-      if (phoneNumber && !pairRequested && (connection === 'connecting' || qr)) {
+      if (phoneNumber && !pairRequested && connection === 'connecting') {
         pairRequested = true;
         try {
           let cleanNum = phoneNumber.replace(/[^0-9]/g, '');
           if (cleanNum.length === 10) cleanNum = '91' + cleanNum;
-          await delay(2000);
-          const code = await sock.requestPairingCode(cleanNum);
-          latestPairingCode = code;
-          latestStatus = 'Pairing Code Ready';
-          if (!settled) { settled = true; resolve({ code }); }
+          await delay(3500);
+          const rawCode = await sock.requestPairingCode(cleanNum);
+          const formattedCode = rawCode ? rawCode.match(/.{1,4}/g)?.join('-') || rawCode : '';
+          latestPairingCode = formattedCode;
+          latestStatus = 'Pairing Code Ready — Enter within 30s';
+          console.log('PAIR CODE GENERATED:', formattedCode);
+          if (!settled) { settled = true; resolve({ code: formattedCode }); }
         } catch (err) {
+          console.error('PAIR ERROR:', err);
           latestStatus = 'Error: ' + err.message;
           if (!settled) { settled = true; reject(err); }
         }
       }
 
       if (connection === 'open') {
-        await delay(1500);
+        await delay(2000);
         latestSessionId = buildJarvisSessionId();
         latestQr = null;
-        latestStatus = 'Connected! Session ID ready';
+        latestStatus = latestSessionId ? 'Connected! Session ID ready' : 'Connected, building Session ID...';
+        console.log('SESSION BUILT:', Boolean(latestSessionId));
       } else if (connection === 'close') {
-        const statusCode = lastDisconnect?.error?.output?.statusCode || '';
-        const errMsg = lastDisconnect?.error?.message || 'Connection Closed';
         if (Number(statusCode) === 401) {
           resetAuthFolder();
         }
         if (!latestSessionId) {
-          latestStatus = `Error: ${errMsg} (${statusCode})`;
+          latestStatus = `Error: ${errMsg || 'Connection Closed'} (${statusCode})`;
         }
         if (!settled) {
           settled = true;
-          reject(new Error(`${errMsg} (${statusCode})`));
+          reject(new Error(`${errMsg || 'Connection Closed'} (${statusCode})`));
         }
       }
     });
@@ -112,7 +119,7 @@ async function createSocket(phoneNumber = '') {
         settled = true;
         reject(new Error('Timeout waiting for WhatsApp response'));
       }
-    }, 25000);
+    }, 30000);
   });
 }
 
